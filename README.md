@@ -31,6 +31,27 @@ winget install ffmpeg           # or: brew install ffmpeg / sudo apt install ffm
 A Pornhub video is downloaded in full before it plays (up to 720p), so long ones take a moment; it's kept for 2 hours so replays and live viewers get it straight away.
 If Pornhub links stop working, update yt-dlp with `yt-dlp -U`.
 
+## Hosting it online
+GitHub Pages can't run `server.js`, so soundgasm/Pornhub links and live sessions don't work there.
+To host the full app, deploy this repo to a host that builds a `Dockerfile` (Railway, Fly.io, Render, a VPS). The Dockerfile installs yt-dlp and ffmpeg and starts the server; nothing else to set up.
+- **Railway:** New Project → Deploy from GitHub repo → pick this repo → Settings → Networking → Generate Domain.
+- **Fly.io:** `fly launch` in this folder, then `fly deploy`.
+
+Pick a server region where Pornhub isn't blocked (it's blocked in several US states and some countries), e.g. Amsterdam/Europe.
+Run a single instance: live rooms are kept in memory.
+
+## Running on an Android phone
+Install [Termux](https://f-droid.org/packages/com.termux/) from F-Droid, then in Termux:
+
+```
+pkg install nodejs ffmpeg python git
+pip install yt-dlp
+git clone https://github.com/pumpkinzpumpkinz5-wq/Hypno-bot && cd Hypno-bot
+node server.js
+```
+
+Open http://127.0.0.1:8080 in Chrome on the phone. Keep Termux open while you use it.
+
 ## Reddit
 "Add from Reddit" works without setup by reading redditp's public archive: popular subreddits only, their Hot page (25 posts), updated every few weeks.
 
