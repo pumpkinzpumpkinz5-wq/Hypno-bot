@@ -93,7 +93,7 @@
   <fieldset>
     <legend>Main audio</legend>
     <input type="file" id="audioFile" accept="audio/*,video/*">
-    <input type="text" id="audioUrl" placeholder="...or paste audio URL">
+    <input type="text" id="audioUrl" placeholder="...or paste audio, soundgasm or Pornhub URL">
     <label class="row">Start at <input type="text" id="startAt" placeholder="0:00" style="width: 80px"></label>
     <div class="seek" id="audioSeek">
       <button id="audioPlayBtn" title="Play/pause just the audio">▶︎</button>
@@ -194,7 +194,7 @@
     </div>
     <input type="file" id="imageFiles" accept="image/*,video/*" multiple hidden>
     <input type="file" id="imageFolder" webkitdirectory hidden>
-    <textarea id="imageUrls" rows="3" placeholder="...or paste picture/GIF/video/YouTube URLs, one per line"></textarea>
+    <textarea id="imageUrls" rows="3" placeholder="...or paste picture/GIF/video/YouTube/Pornhub URLs, one per line"></textarea>
     <button id="addUrls">Add URLs</button>
     <div class="row">
       <input type="text" id="subreddit" placeholder="Subreddit, e.g. wallpapers">
@@ -239,11 +239,39 @@ function setStatus(msg, isError = false, el = statusEl) {
   el.classList.toggle('error', isError);
 }
 
-const urlName = url => url.split('/').pop().split('?')[0] || url;
+// Soundgasm and Pornhub pages aren't files, so server.js fetches the media for them (see /media there)
+const SOUNDGASM = /^https?:\/\/([\w-]+\.)?soundgasm\.net\/\S+/i;
+const PORNHUB = /^https?:\/\/([\w-]+\.)?pornhub\.com\/(view_video\.php\?\S*viewkey=|embed\/)([\w-]+)/i;
+const isSiteLink = url => SOUNDGASM.test(url) || PORNHUB.test(url);
+const siteName = url => {
+  const ph = url.match(PORNHUB);
+  if (ph) return `Pornhub ${ph[3]}`;
+  if (SOUNDGASM.test(url)) return `soundgasm: ${decodeURIComponent(url.split('?')[0].split('/').filter(Boolean).pop()).replace(/-/g, ' ')}`;
+};
+const urlName = url => siteName(url) || url.split('/').pop().split('?')[0] || url;
+
+// Fetches a soundgasm/Pornhub link through server.js, as audio or as video
+async function fetchSiteBlob(url, as) {
+  let res;
+  try {
+    res = await fetch(`media?as=${as}&url=${encodeURIComponent(url)}`);
+  } catch {
+    res = null;
+  }
+  if (!res || res.status === 404 && !res.headers.get('content-type')?.startsWith('text/plain')) {
+    throw new Error(`${urlName(url)}: soundgasm and Pornhub links only work when the app is opened through server.js (run "node server.js" and open http://127.0.0.1:8080).`);
+  }
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(`${urlName(url)}: ${msg.length < 300 && msg ? msg : `HTTP ${res.status}`}`);
+  }
+  return res.blob();
+}
 
 // URLs are fetched to a blob so the canvas never gets tainted.
 // The error's `reason` is 'cors' when only the site's CORS policy stopped it.
-async function fetchBlob(url) {
+async function fetchBlob(url, as = 'audio') {
+  if (isSiteLink(url)) return fetchSiteBlob(url, as);
   let res;
   try {
     res = await fetch(url);
@@ -334,7 +362,7 @@ function addOverlayRow(saved) {
   const row = document.createElement('div');
   row.className = 'overlay';
   row.innerHTML = `<div class="row"><input type="file" accept="audio/*,video/*"><button title="Remove">✕</button></div>
-    <input type="text" placeholder="...or paste audio URL">
+    <input type="text" placeholder="...or paste audio, soundgasm or Pornhub URL">
     <label class="row">Volume <input type="range" min="0" max="1" step="0.01" value="1"></label>`;
   const [fileInput, urlInput, volume] = row.querySelectorAll('input');
   wireSlot(fileInput, urlInput);
@@ -406,7 +434,7 @@ const VIDEO_EXT = /\.(mp4|webm|mov|m4v|ogv)(\?|$)/i;
 const isVideoFile = f => f.type.startsWith('video/') || VIDEO_EXT.test(f.name);
 const isImageFile = f => f.type.startsWith('image/') || /\.(jpe?g|png|gif|webp|avif|bmp)$/i.test(f.name);
 const youtubeId = url => url.match(/(?:youtube\.com\/(?:watch\?.*?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{11})/)?.[1];
-const kindOf = name => youtubeId(name) ? 'youtube' : VIDEO_EXT.test(name) ? 'video' : 'image';
+const kindOf = name => youtubeId(name) ? 'youtube' : VIDEO_EXT.test(name) || PORNHUB.test(name) ? 'video' : 'image';
 
 // How long a picture stays up: its own setting, else a video's length, else the default
 function secsFor(item) {
@@ -444,7 +472,7 @@ function prepare(item) {
   if (!item || item.pic || item.loading || item.bad) return;
   if (item.kind === 'youtube') return item.pic = { yt: youtubeId(item.url) };
   item.loading = (async () => {
-    item.blob ||= await fetchBlob(item.url);
+    item.blob ||= await fetchBlob(item.url, 'video');
     item.pic = item.kind === 'video' ? await decodeVideo(item.blob) : await decodeImage(item.blob);
     if (!images.includes(item)) freePic(item); // removed meanwhile
   })().catch(e => {
@@ -550,8 +578,12 @@ function renderThumbs() {
       media.muted = true;
       media.preload = 'metadata';
     } else media.loading = 'lazy';
-    media.src = item.kind === 'youtube' ? `https://i.ytimg.com/vi/${youtubeId(item.url)}/hqdefault.jpg`
+    // A Pornhub link isn't a video file, so its thumbnail waits until the video has been fetched
+    const site = item.url && isSiteLink(item.url);
+    const src = item.kind === 'youtube' ? `https://i.ytimg.com/vi/${youtubeId(item.url)}/hqdefault.jpg`
+      : site ? item.blob && (item.thumb ||= URL.createObjectURL(item.blob))
       : item.url || (item.thumb ||= URL.createObjectURL(item.blob));
+    if (src) media.src = src;
     const x = document.createElement('button');
     x.textContent = '✕';
     x.title = 'Remove';
@@ -566,7 +598,7 @@ function renderThumbs() {
     secs.onchange = () => { item.secs = +secs.value > 0 ? +secs.value : undefined; saveImages(); sendLive(); };
     el.onclick = () => show(order.indexOf(item));
     el.append(media, x, secs);
-    if (item.kind === 'video') el.insertAdjacentHTML('beforeend', '<span class="badge">▶︎ video</span>');
+    if (item.kind === 'video') el.insertAdjacentHTML('beforeend', `<span class="badge">▶︎ ${site ? 'Pornhub' : 'video'}</span>`);
     if (item.kind === 'youtube') el.insertAdjacentHTML('beforeend', '<span class="badge">▶︎ YouTube</span>');
     return el;
   }));

@@ -16,6 +16,21 @@ Type a room name first to get the same link every time; reloading your page and 
 Files from your computer are uploaded to the server (in memory) so viewers get them too.
 For viewers outside your network, the server has to be reachable from the internet (hosting or a tunnel).
 
+## Soundgasm and Pornhub
+Paste a soundgasm page link into the main audio or an overlay to play its audio.
+Paste a Pornhub video link into an audio box to play just its sound, or into the Pictures / videos list to play it as a video.
+These only work when the app is opened through `server.js`, which fetches the media for the page.
+
+Soundgasm needs no setup. Pornhub needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org) installed on the computer running the server:
+
+```
+pip install -U yt-dlp           # or: winget install yt-dlp / brew install yt-dlp
+winget install ffmpeg           # or: brew install ffmpeg / sudo apt install ffmpeg
+```
+
+A Pornhub video is downloaded in full before it plays (up to 720p), so long ones take a moment; it's kept for 2 hours so replays and live viewers get it straight away.
+If Pornhub links stop working, update yt-dlp with `yt-dlp -U`.
+
 ## Reddit
 "Add from Reddit" works without setup by reading redditp's public archive: popular subreddits only, their Hot page (25 posts), updated every few weeks.
 

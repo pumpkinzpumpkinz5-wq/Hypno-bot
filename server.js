@@ -7,6 +7,9 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
+const { spawn } = require('child_process');
+const { Readable } = require('stream');
 
 const PORT = +process.env.PORT || 8080;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -194,6 +197,91 @@ async function handleReddit(req, res, parts) {
   send(res, 200, await rr.text(), 'application/json');
 }
 
+// Media from sites that don't give out plain file links: /media?as=audio|video&url=<page link>
+// Soundgasm: the page names its .m4a, which is passed through (no setup).
+// Pornhub: downloaded with yt-dlp (needs yt-dlp and ffmpeg installed), as mp3 for audio or
+// mp4 for video, kept in a temp folder for a while so repeat plays and live viewers are instant.
+const MEDIA_DIR = path.join(os.tmpdir(), 'hypp-media');
+const MEDIA_TTL = 2 * 60 * 60 * 1000;
+const mediaJobs = new Map(); // key -> Promise<file path>
+const mediaFiles = new Map(); // key -> { file, at }
+const SITE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
+setInterval(() => {
+  for (const [key, f] of mediaFiles) {
+    if (Date.now() - f.at > MEDIA_TTL) {
+      mediaFiles.delete(key);
+      fs.rm(f.file, { force: true }, () => {});
+    }
+  }
+}, 10 * 60 * 1000).unref();
+
+const httpError = (status, msg) => Object.assign(new Error(msg), { status });
+
+async function pipeRemote(res, url, type) {
+  const r = await fetch(url, { headers: { 'user-agent': SITE_UA } }).catch(() => null);
+  if (!r?.ok) throw httpError(502, `Couldn't get the audio from soundgasm${r ? ` (HTTP ${r.status})` : ''}.`);
+  const headers = { 'content-type': r.headers.get('content-type') || type, 'cache-control': 'private, max-age=3600' };
+  if (r.headers.get('content-length')) headers['content-length'] = r.headers.get('content-length');
+  res.writeHead(200, headers);
+  Readable.fromWeb(r.body).pipe(res);
+}
+
+async function soundgasm(res, url) {
+  if (new URL(url).hostname === 'media.soundgasm.net') return pipeRemote(res, url, 'audio/mp4');
+  const page = await fetch(url, { headers: { 'user-agent': SITE_UA } }).catch(() => null);
+  if (!page?.ok) throw httpError(page?.status === 404 ? 404 : 502, page?.status === 404 ? 'That soundgasm page doesn\'t exist.' : 'Couldn\'t reach soundgasm.');
+  const m = (await page.text()).match(/(?:m4a|mp3)\s*:\s*["']([^"']+)["']/);
+  if (!m) throw httpError(502, 'Couldn\'t find the audio on that soundgasm page.');
+  return pipeRemote(res, new URL(m[1], url).href, 'audio/mp4');
+}
+
+function ytdlp(url, as, key) {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    const out = path.join(MEDIA_DIR, `${key}.%(ext)s`);
+    const args = as === 'audio'
+      ? ['-f', 'ba/b', '-x', '--audio-format', 'mp3']
+      : ['-f', 'b[height<=720]/b', '--remux-video', 'mp4'];
+    const p = spawn('yt-dlp', ['-q', '--no-warnings', '--no-playlist', ...args, '-o', out, url]);
+    let err = '';
+    p.stderr.on('data', d => err += d);
+    p.on('error', e => reject(e.code === 'ENOENT'
+      ? httpError(501, 'Pornhub links need yt-dlp and ffmpeg installed on the computer running server.js (see the README).')
+      : e));
+    p.on('close', code => {
+      const want = as === 'audio' ? '.mp3' : '.mp4';
+      const file = path.join(MEDIA_DIR, key + want);
+      if (code === 0 && fs.existsSync(file)) return resolve(file);
+      console.error('yt-dlp:', err.trim());
+      reject(httpError(502, /ffmpeg|ffprobe/i.test(err)
+        ? 'Pornhub links need ffmpeg installed too (see the README).'
+        : `Couldn't get that Pornhub video. It may be private or removed, or yt-dlp needs updating (yt-dlp -U).`));
+    });
+  });
+}
+
+async function handleMedia(req, res, query) {
+  const url = query.get('url') || '';
+  const as = query.get('as') === 'video' ? 'video' : 'audio';
+  let host;
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return send(res, 400, 'Not a link'); }
+  if (host === 'soundgasm.net' || host.endsWith('.soundgasm.net')) return soundgasm(res, url);
+  if (!(host === 'pornhub.com' || host.endsWith('.pornhub.com'))) return send(res, 400, 'Only soundgasm and Pornhub links go through here.');
+
+  const key = crypto.createHash('sha1').update(as + ' ' + url).digest('hex').slice(0, 16);
+  let file = mediaFiles.get(key)?.file;
+  if (!file || !fs.existsSync(file)) {
+    if (!mediaJobs.has(key)) mediaJobs.set(key, ytdlp(url, as, key).finally(() => mediaJobs.delete(key)));
+    file = await mediaJobs.get(key);
+    mediaFiles.set(key, { file, at: Date.now() });
+  }
+  mediaFiles.get(key).at = Date.now();
+  const st = fs.statSync(file);
+  res.writeHead(200, { 'content-type': as === 'audio' ? 'audio/mpeg' : 'video/mp4', 'content-length': st.size, 'cache-control': 'private, max-age=3600' });
+  fs.createReadStream(file).pipe(res);
+}
+
 function serveStatic(req, res, urlPath) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
   // "/" and room links like "/my-room" (one segment, no dot) get the app
@@ -215,6 +303,7 @@ http.createServer(async (req, res) => {
     const parts = pathname.split('/').filter(Boolean);
     if (parts[0] === 'live') await handleLive(req, res, parts.slice(1), searchParams);
     else if (parts[0] === 'reddit') await handleReddit(req, res, parts.slice(1));
+    else if (parts[0] === 'media' && parts.length === 1) await handleMedia(req, res, searchParams);
     else serveStatic(req, res, pathname);
   } catch (e) {
     if (!res.headersSent) send(res, e.status || 400, e.status ? e.message : 'Bad request');
