@@ -236,7 +236,48 @@ async function soundgasm(res, url) {
   return pipeRemote(res, new URL(m[1], url).href, 'audio/mp4');
 }
 
-function ytdlp(url, as, key) {
+// Pornhub changes its site often and old yt-dlp versions stop working, so when a download
+// fails yt-dlp updates itself (at most once an hour) and the download is tried again.
+const run = (cmd, args) => new Promise(resolve => {
+  let out = '';
+  const p = spawn(cmd, args);
+  p.stdout.on('data', d => out += d);
+  p.stderr.on('data', d => out += d);
+  p.on('error', () => resolve({ code: -1, out }));
+  p.on('close', code => resolve({ code, out }));
+});
+
+let lastUpdate = 0;
+async function updateYtdlp() {
+  if (Date.now() - lastUpdate < 60 * 60 * 1000) return false;
+  lastUpdate = Date.now();
+  console.log('Updating yt-dlp...');
+  const self = await run('yt-dlp', ['-U']);
+  if (self.code === 0 && !/pip|package manager|not supported/i.test(self.out)) return true;
+  // Installed with pip (or a package manager that pip can override): update it with pip instead
+  for (const [cmd, args] of [['python3', ['-m', 'pip']], ['python', ['-m', 'pip']], ['pip', []]]) {
+    const r = await run(cmd, [...args, 'install', '-U', 'yt-dlp']);
+    if (r.code === 0) return true;
+    if (/externally-managed/i.test(r.out)) {
+      const r2 = await run(cmd, [...args, 'install', '-U', '--break-system-packages', 'yt-dlp']);
+      if (r2.code === 0) return true;
+    }
+  }
+  console.error('Couldn\'t update yt-dlp automatically. Run "yt-dlp -U" or "pip install -U yt-dlp" yourself.');
+  return false;
+}
+
+async function ytdlp(url, as, key) {
+  try {
+    return await ytdlpOnce(url, as, key);
+  } catch (e) {
+    if (e.status !== 502 || e.ffmpeg || !(await updateYtdlp())) throw e;
+    console.log('yt-dlp updated, trying again');
+    return ytdlpOnce(url, as, key);
+  }
+}
+
+function ytdlpOnce(url, as, key) {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(MEDIA_DIR, { recursive: true });
     const out = path.join(MEDIA_DIR, `${key}.%(ext)s`);
@@ -254,9 +295,12 @@ function ytdlp(url, as, key) {
       const file = path.join(MEDIA_DIR, key + want);
       if (code === 0 && fs.existsSync(file)) return resolve(file);
       console.error('yt-dlp:', err.trim());
-      reject(httpError(502, /ffmpeg|ffprobe/i.test(err)
-        ? 'Pornhub links need ffmpeg installed too (see the README).'
-        : `Couldn't get that Pornhub video. It may be private or removed, or yt-dlp needs updating (yt-dlp -U).`));
+      if (/ffmpeg|ffprobe/i.test(err) && !/^ERROR: \[PornHub\]/m.test(err)) {
+        return reject(Object.assign(httpError(502, 'Pornhub links need ffmpeg installed too (see the README).'), { ffmpeg: true }));
+      }
+      // Show yt-dlp's own reason, e.g. "Video has been removed" or "This video is unavailable in your country"
+      const why = (err.match(/^ERROR: (?:\[\w+\] [\w-]+: )?(.+)$/m)?.[1] || '').replace(/;? ?please report this issue.*$/i, '').trim().slice(0, 150).replace(/([^.!?])$/, '$1.');
+      reject(httpError(502, `Couldn't get that Pornhub video${why ? `: ${why}` : '.'} If it plays on Pornhub, update yt-dlp (yt-dlp -U).`));
     });
   });
 }
