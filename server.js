@@ -239,12 +239,12 @@ async function soundgasm(res, url) {
 // Pornhub changes its site often and old yt-dlp versions stop working, so when a download
 // fails yt-dlp updates itself (at most once an hour) and the download is tried again.
 const run = (cmd, args) => new Promise(resolve => {
-  let out = '';
+  let out = '', stdout = '';
   const p = spawn(cmd, args);
-  p.stdout.on('data', d => out += d);
+  p.stdout.on('data', d => { out += d; stdout += d; });
   p.stderr.on('data', d => out += d);
-  p.on('error', () => resolve({ code: -1, out }));
-  p.on('close', code => resolve({ code, out }));
+  p.on('error', e => resolve({ code: -1, out, stdout, missing: e.code === 'ENOENT' }));
+  p.on('close', code => resolve({ code, out, stdout }));
 });
 
 let lastUpdate = 0;
@@ -284,7 +284,8 @@ function ytdlpOnce(url, as, key) {
     const args = as === 'audio'
       ? ['-f', 'ba/b', '-x', '--audio-format', 'mp3']
       : ['-f', 'b[height<=720]/b', '--remux-video', 'mp4'];
-    const p = spawn('yt-dlp', ['-q', '--no-warnings', '--no-playlist', ...args, '-o', out, url]);
+    // -N: fetch several pieces of a streamed (HLS) video at once, which is much faster
+    const p = spawn('yt-dlp', ['-q', '--no-warnings', '--no-playlist', '-N', '8', ...args, '-o', out, url]);
     let err = '';
     p.stderr.on('data', d => err += d);
     p.on('error', e => reject(e.code === 'ENOENT'
@@ -305,25 +306,110 @@ function ytdlpOnce(url, as, key) {
   });
 }
 
+// Videos play straight away when Pornhub offers a plain mp4: the server finds its address with
+// yt-dlp and passes it through piece by piece (the browser asks for byte ranges as it plays).
+// The address only works from the server's own IP, which is why it isn't handed to the browser.
+// Videos only offered as a stream (HLS) are downloaded in full first, as before.
+const STREAM_TTL = 30 * 60 * 1000;
+const streams = new Map(); // key -> Promise<{ url, headers, at } | null>
+
+async function resolveStream(url) {
+  const r = await run('yt-dlp', ['-j', '--no-warnings', '--no-playlist',
+    '-f', 'b[height<=720][ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]', url]);
+  if (r.missing) throw httpError(501, 'Pornhub links need yt-dlp and ffmpeg installed on the computer running server.js (see the README).');
+  if (r.code !== 0) return null; // no plain mp4 (or another problem): the download below reports it
+  try {
+    const info = JSON.parse(r.stdout.trim().split('\n').pop());
+    const f = info.requested_downloads?.[0] || info;
+    if (!f.url) return null;
+    const headers = {};
+    for (const [k, v] of Object.entries(f.http_headers || info.http_headers || {})) {
+      if (!/^(accept-encoding|range|host)$/i.test(k)) headers[k] = v;
+    }
+    return { url: f.url, headers, at: Date.now() };
+  } catch {
+    return null;
+  }
+}
+
+function getStream(url, key, fresh) {
+  const cached = streams.get(key);
+  if (!fresh && cached) return cached;
+  const job = resolveStream(url).then(s => {
+    if (!s) streams.delete(key);
+    return s;
+  }, e => { streams.delete(key); throw e; });
+  streams.set(key, job);
+  setTimeout(() => streams.get(key) === job && streams.delete(key), STREAM_TTL).unref();
+  return job;
+}
+
+async function proxyStream(req, res, url, key) {
+  for (const fresh of [false, true]) {
+    const s = await getStream(url, key, fresh);
+    if (!s) return false;
+    const headers = { ...s.headers };
+    if (req.headers.range) headers.Range = req.headers.range;
+    const ac = new AbortController();
+    res.on('close', () => ac.abort());
+    const r = await fetch(s.url, { headers, signal: ac.signal }).catch(() => null);
+    if (!r || !(r.ok || r.status === 206)) {
+      r?.body?.cancel().catch(() => {});
+      continue; // the address may have expired: look it up again once
+    }
+    const out = { 'content-type': 'video/mp4', 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=3600' };
+    for (const h of ['content-length', 'content-range']) if (r.headers.get(h)) out[h] = r.headers.get(h);
+    res.writeHead(r.status, out);
+    if (req.method === 'HEAD') { r.body?.cancel().catch(() => {}); return res.end(), true; }
+    Readable.fromWeb(r.body).on('error', () => res.destroy()).pipe(res);
+    return true;
+  }
+  streams.delete(key);
+  return false;
+}
+
+// Sends a downloaded file, with byte ranges so videos can be scrubbed without loading all of it
+function sendFile(req, res, file, type) {
+  const size = fs.statSync(file).size;
+  const headers = { 'content-type': type, 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=3600' };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  let start = 0, end = size - 1, status = 200;
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { start = +m[1]; end = m[2] ? Math.min(+m[2], size - 1) : size - 1; }
+    else start = Math.max(0, size - +m[2]);
+    if (start > end || start >= size) {
+      res.writeHead(416, { 'content-range': `bytes */${size}` });
+      return res.end();
+    }
+    status = 206;
+    headers['content-range'] = `bytes ${start}-${end}/${size}`;
+  }
+  headers['content-length'] = end - start + 1;
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(file, { start, end }).pipe(res);
+}
+
+const PORNHUB_HOST = /(^|\.)pornhub(premium)?\.(com|org|net)$/;
+
 async function handleMedia(req, res, query) {
   const url = query.get('url') || '';
   const as = query.get('as') === 'video' ? 'video' : 'audio';
   let host;
   try { host = new URL(url).hostname.toLowerCase(); } catch { return send(res, 400, 'Not a link'); }
   if (host === 'soundgasm.net' || host.endsWith('.soundgasm.net')) return soundgasm(res, url);
-  if (!(host === 'pornhub.com' || host.endsWith('.pornhub.com'))) return send(res, 400, 'Only soundgasm and Pornhub links go through here.');
+  if (!PORNHUB_HOST.test(host)) return send(res, 400, 'Only soundgasm and Pornhub links go through here.');
 
   const key = crypto.createHash('sha1').update(as + ' ' + url).digest('hex').slice(0, 16);
   let file = mediaFiles.get(key)?.file;
+  if (as === 'video' && (!file || !fs.existsSync(file)) && await proxyStream(req, res, url, key)) return;
   if (!file || !fs.existsSync(file)) {
     if (!mediaJobs.has(key)) mediaJobs.set(key, ytdlp(url, as, key).finally(() => mediaJobs.delete(key)));
     file = await mediaJobs.get(key);
     mediaFiles.set(key, { file, at: Date.now() });
   }
   mediaFiles.get(key).at = Date.now();
-  const st = fs.statSync(file);
-  res.writeHead(200, { 'content-type': as === 'audio' ? 'audio/mpeg' : 'video/mp4', 'content-length': st.size, 'cache-control': 'private, max-age=3600' });
-  fs.createReadStream(file).pipe(res);
+  sendFile(req, res, file, as === 'audio' ? 'audio/mpeg' : 'video/mp4');
 }
 
 function serveStatic(req, res, urlPath) {
@@ -347,7 +433,7 @@ http.createServer(async (req, res) => {
     const parts = pathname.split('/').filter(Boolean);
     if (parts[0] === 'live') await handleLive(req, res, parts.slice(1), searchParams);
     else if (parts[0] === 'reddit') await handleReddit(req, res, parts.slice(1));
-    else if (parts[0] === 'media' && parts.length === 1) await handleMedia(req, res, searchParams);
+    else if (parts[0] === 'media' && parts.length === 1 && /^(GET|HEAD)$/.test(req.method)) await handleMedia(req, res, searchParams);
     else serveStatic(req, res, pathname);
   } catch (e) {
     if (!res.headersSent) send(res, e.status || 400, e.status ? e.message : 'Bad request');

@@ -28,7 +28,7 @@ pip install -U yt-dlp           # or: winget install yt-dlp / brew install yt-dl
 winget install ffmpeg           # or: brew install ffmpeg / sudo apt install ffmpeg
 ```
 
-A Pornhub video is downloaded in full before it plays (up to 720p), so long ones take a moment; it's kept for 2 hours so replays and live viewers get it straight away.
+A Pornhub video in the Pictures/Video list starts playing straight away when Pornhub offers a plain mp4 (up to 720p): the server passes it through as it plays. Otherwise it's downloaded in full first, so long ones take a moment, and kept for 2 hours so replays and live viewers get it straight away. If one can't be played, the reason shows under the buttons.
 If Pornhub links stop working, update yt-dlp with `yt-dlp -U`.
 
 ## Hosting it online

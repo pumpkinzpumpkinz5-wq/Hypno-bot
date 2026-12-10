@@ -112,8 +112,8 @@
 
   <fieldset id="imageBox">
     <legend>Pictures / GIFs / videos</legend>
-    <button id="picturesBtn">Pictures… (0)</button>
-    <label class="row" title="Default for each picture. Set your own per picture in the Pictures window. Videos play to the end unless you set a time.">Seconds per picture <input type="number" id="slideSecs" min="1" step="1" value="10" style="width: 80px"></label>
+    <button id="picturesBtn">Pictures/Video… (0)</button>
+    <label class="row" title="How long each picture (or GIF) stays up. Videos always play to the end, unless you set a time for one in the Pictures/Video window.">Seconds per picture <input type="number" id="slideSecs" min="1" step="1" value="10" style="width: 80px"></label>
     <label class="row">Video volume <input type="range" id="videoVolume" min="0" max="1" step="0.01" value="0.5"></label>
     <label class="row">Shuffle <input type="checkbox" id="shuffle"></label>
     <label class="row">Crossfade <input type="checkbox" id="crossfade" checked></label>
@@ -187,7 +187,7 @@
 
 <dialog id="imagesDlg">
   <div class="dlg">
-    <div class="dlgHead"><b>Pictures</b><button id="closeImages" title="Close (Esc)">✕</button></div>
+    <div class="dlgHead"><b>Pictures/Video</b><button id="closeImages" title="Close (Esc)">✕</button></div>
     <div id="dropZone">
       Drop pictures, GIFs or videos here
       <div class="buttons"><button id="pickImages">Choose files</button><button id="pickFolder">Choose folder</button></div>
@@ -241,20 +241,21 @@ function setStatus(msg, isError = false, el = statusEl) {
 
 // Soundgasm and Pornhub pages aren't files, so server.js fetches the media for them (see /media there)
 const SOUNDGASM = /^https?:\/\/([\w-]+\.)?soundgasm\.net\/\S+/i;
-const PORNHUB = /^https?:\/\/([\w-]+\.)?pornhub\.com\/(view_video\.php\?\S*viewkey=|embed\/)([\w-]+)/i;
+const PORNHUB = /^https?:\/\/([\w-]+\.)?pornhub(?:premium)?\.(?:com|org|net)\/(?:view_video\.php\?\S*viewkey=|embed\/)([\w-]+)/i;
 const isSiteLink = url => SOUNDGASM.test(url) || PORNHUB.test(url);
 const siteName = url => {
   const ph = url.match(PORNHUB);
-  if (ph) return `Pornhub ${ph[3]}`;
+  if (ph) return `Pornhub ${ph[2]}`;
   if (SOUNDGASM.test(url)) return `soundgasm: ${decodeURIComponent(url.split('?')[0].split('/').filter(Boolean).pop()).replace(/-/g, ' ')}`;
 };
 const urlName = url => siteName(url) || url.split('/').pop().split('?')[0] || url;
 
 // Fetches a soundgasm/Pornhub link through server.js, as audio or as video
-async function fetchSiteBlob(url, as) {
+const siteMediaUrl = (url, as) => `media?as=${as}&url=${encodeURIComponent(url)}`;
+async function fetchSite(url, as, init) {
   let res;
   try {
-    res = await fetch(`media?as=${as}&url=${encodeURIComponent(url)}`);
+    res = await fetch(siteMediaUrl(url, as), init);
   } catch {
     res = null;
   }
@@ -265,7 +266,15 @@ async function fetchSiteBlob(url, as) {
     const msg = await res.text().catch(() => '');
     throw new Error(`${urlName(url)}: ${msg.length < 300 && msg ? msg : `HTTP ${res.status}`}`);
   }
-  return res.blob();
+  return res;
+}
+const fetchSiteBlob = async (url, as) => (await fetchSite(url, as)).blob();
+// A Pornhub video plays straight from server.js (it can be long, so it isn't loaded into memory).
+// This asks for its first bytes, which makes the server get it ready and reports any problem.
+async function checkSiteVideo(url) {
+  const res = await fetchSite(url, 'video', { headers: { range: 'bytes=0-1' } });
+  res.body?.cancel().catch(() => {});
+  return siteMediaUrl(url, 'video');
 }
 
 // URLs are fetched to a blob so the canvas never gets tainted.
@@ -372,6 +381,7 @@ function addOverlayRow(saved) {
     volume.value = saved.volume ?? 1;
   }
   volume.oninput = () => { if (row.gain) row.gain.gain.value = +volume.value; };
+  volume.onchange = () => { saveSession(); sendLive(); };
   row.querySelector('button').onclick = () => { row.remove(); loadAll(); };
   $('overlays').append(row);
   return row;
@@ -436,11 +446,15 @@ const isImageFile = f => f.type.startsWith('image/') || /\.(jpe?g|png|gif|webp|a
 const youtubeId = url => url.match(/(?:youtube\.com\/(?:watch\?.*?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{11})/)?.[1];
 const kindOf = name => youtubeId(name) ? 'youtube' : VIDEO_EXT.test(name) || PORNHUB.test(name) ? 'video' : 'image';
 
-// How long a picture stays up: its own setting, else a video's length, else the default
+// How long a slide stays up: its own setting, else a video's full length, else (pictures only)
+// "Seconds per picture". A YouTube video's length comes from its player once it has loaded.
+const YT_WAIT = 600; // until YouTube reports the length; it normally does within a second
 function secsFor(item) {
   if (item.secs) return item.secs;
+  if (item.kind === 'youtube') return item.ytDur ? Math.max(1, item.ytDur - VIDEO_SKIP_SECS) : YT_WAIT;
   const d = item.pic?.video?.duration;
-  return isFinite(d) && d > VIDEO_SKIP_SECS ? d - VIDEO_SKIP_SECS : slideSecs();
+  if (isFinite(d) && d > 0) return d > VIDEO_SKIP_SECS ? d - VIDEO_SKIP_SECS : d;
+  return item.kind === 'video' ? YT_WAIT : slideSecs();
 }
 
 function freePic(item) {
@@ -455,12 +469,12 @@ function freePic(item) {
   } else p.frames?.forEach(f => f.bmp.close());
 }
 
-async function decodeVideo(blob) {
+async function decodeVideo(blobOrUrl) {
   const video = document.createElement('video');
   video.muted = true;
   video.loop = true;
   video.playsInline = true;
-  video.src = URL.createObjectURL(blob);
+  video.src = typeof blobOrUrl === 'string' ? blobOrUrl : URL.createObjectURL(blobOrUrl);
   await new Promise((resolve, reject) => {
     video.onloadeddata = resolve;
     video.onerror = () => { URL.revokeObjectURL(video.src); reject(new Error(`Can't play this video in this browser`)); };
@@ -471,12 +485,27 @@ async function decodeVideo(blob) {
 function prepare(item) {
   if (!item || item.pic || item.loading || item.bad) return;
   if (item.kind === 'youtube') return item.pic = { yt: youtubeId(item.url) };
+  const site = item.kind === 'video' && item.url && PORNHUB.test(item.url);
+  const msg = site && `Getting ${urlName(item.url)}... (the first time can take a minute)`;
+  if (msg && !following) setStatus(msg);
   item.loading = (async () => {
-    item.blob ||= await fetchBlob(item.url, 'video');
-    item.pic = item.kind === 'video' ? await decodeVideo(item.blob) : await decodeImage(item.blob);
+    if (site) {
+      item.src ||= await checkSiteVideo(item.url);
+      item.pic = await decodeVideo(item.src);
+    } else {
+      item.blob ||= await fetchBlob(item.url, 'video');
+      item.pic = item.kind === 'video' ? await decodeVideo(item.blob) : await decodeImage(item.blob);
+    }
     if (!images.includes(item)) freePic(item); // removed meanwhile
+    if (msg && statusEl.textContent === msg) setStatus('');
+    if (site) renderThumbs();
   })().catch(e => {
     item.bad = e.message || 'Could not load this picture';
+    // Shown where it can be seen (a thumbnail's tooltip doesn't show on phones)
+    if (site) {
+      setStatus(item.bad, true);
+      setStatus(item.bad, true, dlgStatus);
+    }
     renderThumbs();
   }).finally(() => item.loading = null);
 }
@@ -546,7 +575,7 @@ function rebuildOrder() {
 }
 
 function renderThumbs() {
-  $('picturesBtn').textContent = `Pictures… (${images.length})`;
+  $('picturesBtn').textContent = `Pictures/Video… (${images.length})`;
   if (!$('imagesDlg').open) return;
   const groups = new Map();
   for (const item of images) if (item.group) groups.set(item.group, [...groups.get(item.group) || [], item]);
@@ -581,7 +610,7 @@ function renderThumbs() {
     // A Pornhub link isn't a video file, so its thumbnail waits until the video has been fetched
     const site = item.url && isSiteLink(item.url);
     const src = item.kind === 'youtube' ? `https://i.ytimg.com/vi/${youtubeId(item.url)}/hqdefault.jpg`
-      : site ? item.blob && (item.thumb ||= URL.createObjectURL(item.blob))
+      : site ? item.src || item.blob && (item.thumb ||= URL.createObjectURL(item.blob))
       : item.url || (item.thumb ||= URL.createObjectURL(item.blob));
     if (src) media.src = src;
     const x = document.createElement('button');
@@ -592,7 +621,7 @@ function renderThumbs() {
     secs.type = 'number';
     secs.min = 1;
     secs.placeholder = item.kind === 'video' ? 'full' : `${slideSecs()}s`;
-    secs.title = 'Seconds to show this one';
+    secs.title = item.kind === 'image' ? 'Seconds to show this one' : 'Seconds to play this one (empty: the whole video)';
     secs.value = item.secs || '';
     secs.onclick = e => e.stopPropagation();
     secs.onchange = () => { item.secs = +secs.value > 0 ? +secs.value : undefined; saveImages(); sendLive(); };
@@ -744,6 +773,18 @@ async function decodeOverlay(blob) {
   return decoded.get(blob);
 }
 
+// The loaded files are kept so the next visit can restore them; overlay volumes are read fresh
+let lastSession = null;
+function saveSession() {
+  if (following || !lastSession) return;
+  const rows = [...$('overlays').children];
+  const overlays = lastSession.overlays.map((o, i) => {
+    const slider = (overlayRows[i] || rows[i])?.querySelectorAll('input')[2];
+    return { ...o, volume: slider ? +slider.value : o.volume };
+  });
+  idb('readwrite', s => s.put({ ...lastSession, overlays }, 'session')).catch(() => {});
+}
+
 async function loadAll(verb = 'Loaded') {
   setStatus('Loading...');
   try {
@@ -778,7 +819,8 @@ async function loadAll(verb = 'Loaded') {
     overlayRows = rows;
     startOverlays();
 
-    if (!following) idb('readwrite', s => s.put({ main, spiral, overlays }, 'session')).catch(() => {});
+    lastSession = { main, spiral, overlays };
+    saveSession();
     const names = [main, spiral, ...overlays].filter(Boolean).map(s => s.listenOnly ? `${s.name} (listen-only)` : s.name);
     setStatus(names.length ? `${verb}: ${names.join(', ')}` : '');
     sendLive();
@@ -1183,6 +1225,16 @@ function drawPicture(src, W, H) {
 // YouTube can't be drawn on the canvas, so it plays (muted) in an iframe behind it
 const ytFrame = $('ytFrame');
 let ytCmdAt = 0;
+// Asks the player to report on itself, which is how the video's length is learned
+ytFrame.addEventListener('load', () => ytFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 'hypp' }), '*'));
+addEventListener('message', e => {
+  if (e.source !== ytFrame.contentWindow || typeof e.data !== 'string') return;
+  let msg;
+  try { msg = JSON.parse(e.data); } catch { return; }
+  const dur = msg?.info?.duration;
+  const item = order[slide];
+  if (dur > 0 && item?.pic?.yt) for (const i of images) if (i.kind === 'youtube' && youtubeId(i.url) === item.pic.yt) i.ytDur = dur;
+});
 function updateYoutube(now) {
   const id = order[slide]?.pic?.yt;
   stage.classList.toggle('yt', !!id);
@@ -1321,9 +1373,9 @@ document.addEventListener('input', () => {
 
 // ---- Sharing a setup (link) and live sessions ----
 // A setup is { fields, media: { audio, overlays, spiral }, images }, all as links.
-// Master volume and "full screen on play" are the viewer's own business, so they aren't shared.
-// The main/video volumes are, so viewers hear the host's mix.
-const sharedFields = savedFields.filter(id => !['audioUrl', 'spiralUrl', 'volume', 'fsOnPlay', 'roomName'].includes(id));
+// All the volumes (master, main, video, overlays) go into a setup, so it opens the way it was saved.
+// "Full screen on play" is the viewer's own business, and a live viewer keeps their own master volume.
+const sharedFields = savedFields.filter(id => !['audioUrl', 'spiralUrl', 'fsOnPlay', 'roomName'].includes(id));
 
 // `toUrl(blob)` turns a file from this computer into a link (live sessions upload it);
 // without it those are left out. Also returns a map of picture -> index in setup.images.
@@ -1334,9 +1386,9 @@ async function buildSetup(toUrl) {
   };
   const overlays = [];
   for (const row of $('overlays').children) {
-    const [fileInput, urlInput] = row.querySelectorAll('input');
+    const [fileInput, urlInput, volume] = row.querySelectorAll('input');
     const url = await link(fileInput.saved, urlInput);
-    if (url) overlays.push(url);
+    if (url) overlays.push({ url, volume: +volume.value });
   }
   const list = [], idx = new Map();
   for (const item of images) {
@@ -1359,7 +1411,7 @@ async function buildSetup(toUrl) {
 
 function applyFields(fields) {
   for (const [id, v] of Object.entries(fields)) {
-    if (!sharedFields.includes(id)) continue;
+    if (!sharedFields.includes(id) || (following && id === 'volume')) continue;
     if ($(id).type === 'checkbox') $(id).checked = v; else $(id).value = v;
   }
   $('spiralPattern').onchange();
@@ -1380,7 +1432,12 @@ async function applyMedia({ audio: audioLink, overlays, spiral }) {
     urlInput.value = url || '';
   }
   $('overlays').replaceChildren();
-  for (const url of overlays) addOverlayRow().querySelectorAll('input')[1].value = url;
+  // Older links have just the URL; newer ones { url, volume }
+  for (const o of overlays) {
+    const [, urlInput, volume] = addOverlayRow().querySelectorAll('input');
+    urlInput.value = typeof o === 'string' ? o : o.url;
+    if (o.volume != null) volume.value = o.volume;
+  }
   await loadAll(following ? 'Live' : 'Opened shared setup');
 }
 
@@ -1576,15 +1633,24 @@ function joinLive(id) {
 
   async function applyLive(msg) {
     const { setup, slide: s } = msg.state;
-    const changed = part => {
-      const k = JSON.stringify(setup[part]);
+    const changed = (part, value = setup[part]) => {
+      const k = JSON.stringify(value);
       if (keys[part] === k) return false;
       keys[part] = k;
       return true;
     };
     if (changed('fields')) applyFields(setup.fields);
     if (changed('images')) applyImages(setup.images);
-    if (changed('media')) await applyMedia(setup.media);
+    // An overlay volume change just moves that slider, so the audio isn't reloaded
+    const overlayUrl = o => typeof o === 'string' ? o : o.url;
+    const mediaLinks = { ...setup.media, overlays: setup.media.overlays.map(overlayUrl) };
+    if (changed('mediaLinks', mediaLinks)) await applyMedia(setup.media);
+    else setup.media.overlays.forEach((o, i) => {
+      const row = $('overlays').children[i];
+      if (!row || o.volume == null) return;
+      row.querySelectorAll('input')[2].value = o.volume;
+      if (row.gain) row.gain.gain.value = +o.volume;
+    });
     // Follow the host's picture order and current picture
     const cur = order[slide];
     order = s.order.map(i => images[i]).filter(Boolean);
