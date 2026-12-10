@@ -1470,7 +1470,9 @@ $('shareBtn').onclick = async () => {
   const isLocal = saved => saved && !saved.url;
   const local = images.filter(i => !i.url).length + [$('audioFile'), $('spiralFile'), ...$('overlays').querySelectorAll('input[type=file]')]
     .filter(f => isLocal(f.saved)).length;
-  const link = `${location.origin}${location.pathname}#setup=${await packSetup(setup)}`;
+  // In the query (?setup=), not the #hash: opening a #hash link where the app is already open
+  // doesn't reload the page, and some apps drop the #part, so the old setup stayed up
+  const link = `${location.origin}${location.pathname}?setup=${await packSetup(setup)}`;
   const copied = await copyLink(link);
   setStatus((copied ? 'Link copied.' : `Copy this link:\n${link}`) +
     (local ? `\n${local} file(s) from your computer aren't included. Use links, or Go live, to share them.` : ''));
@@ -1694,10 +1696,15 @@ async function start() {
   // A one-word path like /my-room is a room, but only when server.js is serving the page
   const liveId = new URLSearchParams(location.search).get('live') ||
     (location.pathname.match(/^\/([^/.]+)$/) && await hasServer && location.pathname.slice(1));
-  const sharedSetup = location.hash.startsWith('#setup=') && location.hash.slice('#setup='.length);
+  // ?setup= links, and older #setup= ones
+  const sharedSetup = new URLSearchParams(location.search).get('setup') ||
+    location.hash.startsWith('#setup=') && location.hash.slice('#setup='.length);
   if (liveId) return joinLive(liveId);
   if (sharedSetup) {
-    history.replaceState(null, '', location.pathname + location.search); // so reloading doesn't re-apply it
+    // So reloading doesn't re-apply it
+    const rest = new URLSearchParams(location.search);
+    rest.delete('setup');
+    history.replaceState(null, '', location.pathname + (rest.size ? `?${rest}` : ''));
     // Browsers only allow sound and full screen after a tap, so a shared setup opens with a
     // Start button that does both in one go
     const startBtn = $('joinBtn');
@@ -1737,6 +1744,8 @@ async function start() {
     .catch(() => addUrls(DEFAULT_IMAGE_URLS));
 }
 start();
+// An old #setup= link opened where the app is already open only changes the #hash, so reload for it
+addEventListener('hashchange', () => { if (location.hash.startsWith('#setup=')) location.reload(); });
 </script>
 </body>
 </html>
