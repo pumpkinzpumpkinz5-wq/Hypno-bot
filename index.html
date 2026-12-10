@@ -50,7 +50,10 @@
   #audioSeek { margin-top: 0; }
   #volume { width: 80px; }
   .seek button { padding: 8px 10px; }
-  #playBtn, #audioPlayBtn { width: 44px; }
+  #playBtn { width: 44px; }
+  /* Small, so it isn't mistaken for the main Play button */
+  #audioPlayBtn { font-size: 11px; }
+  #audioSeek #audioPlayBtn { width: 28px; padding: 3px 0; }
   #muteBtn { width: 40px; }
   #fitBtn { width: 48px; display: none; }
   /* Full screen: video fills the screen, controls float at the bottom and fade when the mouse is still */
@@ -1695,13 +1698,32 @@ async function start() {
   if (liveId) return joinLive(liveId);
   if (sharedSetup) {
     history.replaceState(null, '', location.pathname + location.search); // so reloading doesn't re-apply it
+    // Browsers only allow sound and full screen after a tap, so a shared setup opens with a
+    // Start button that does both in one go
+    const startBtn = $('joinBtn');
+    startBtn.textContent = 'Loading...';
+    startBtn.disabled = true;
+    startBtn.hidden = false;
+    startBtn.onclick = async () => {
+      startBtn.hidden = true;
+      stage.requestFullscreen?.().catch(() => {});
+      if (mediaPaused) setMediaPaused(false);
+      if (audio.src && audio.paused) await playAudio().catch(e => setStatus(e.message, true));
+    };
+    const ready = () => {
+      startBtn.textContent = '▶︎ Start';
+      startBtn.disabled = false;
+    };
     return unpackSetup(sharedSetup)
       .then(setup => {
         applyFields(setup.fields);
         applyImages(setup.images);
         return applyMedia(setup.media);
       })
-      .catch(() => setStatus('This share link is broken or incomplete.', true));
+      .then(ready, () => {
+        ready();
+        setStatus('This share link is broken or incomplete.', true);
+      });
   }
   idb('readonly', s => s.get('session')).then(session => {
     if (!session) return;
