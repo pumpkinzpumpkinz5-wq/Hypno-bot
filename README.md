@@ -40,6 +40,8 @@ To host the full app, deploy this repo to a host that builds a `Dockerfile` (Rai
 Pick a server region where Pornhub isn't blocked (it's blocked in several US states and some countries), e.g. Amsterdam/Europe.
 Run a single instance: live rooms are kept in memory.
 
+**Short share links** (`yoursite/s/abc12345`) are saved as small files on the server. Railway wipes the server's files on every redeploy, so add a Volume to keep them: in the service, right-click (or ⌘K) → Add Volume, mount path `/data`. The server uses `/data` automatically when it exists (or set `DATA_DIR`). Without a server, Share setup gives a long link that holds the whole setup instead.
+
 ## Running on an Android phone
 Install [Termux](https://f-droid.org/packages/com.termux/) from F-Droid, then in Termux:
 

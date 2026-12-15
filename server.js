@@ -412,6 +412,31 @@ async function handleMedia(req, res, query) {
   sendFile(req, res, file, as === 'audio' ? 'audio/mpeg' : 'video/mp4');
 }
 
+// Short share links: the app posts a packed setup and gets back an id; /s/<id> opens it.
+// Saved as files in DATA_DIR. On Railway, add a Volume mounted at /data so they survive
+// redeploys (it's used automatically when it exists); otherwise they're kept in .data here.
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : path.join(ROOT, '.data'));
+const SHARE_DIR = path.join(DATA_DIR, 'shares');
+const SHARE_ID = /^[\w-]{6,16}$/;
+fs.mkdirSync(SHARE_DIR, { recursive: true });
+
+async function handleShare(req, res, parts) {
+  const [id] = parts;
+  if (!id && req.method === 'POST') {
+    const body = String(await readBody(req, MAX_STATE_BYTES)).trim();
+    if (!/^[\w-]+$/.test(body)) return send(res, 400, 'Bad setup');
+    // Named after its contents, so sharing the same setup twice gives the same link
+    const sid = crypto.createHash('sha256').update(body).digest('base64url').slice(0, 8);
+    await fs.promises.writeFile(path.join(SHARE_DIR, sid), body);
+    return json(res, { id: sid });
+  }
+  if (!SHARE_ID.test(id || '') || req.method !== 'GET') return send(res, 404, 'Not found');
+  fs.readFile(path.join(SHARE_DIR, id), 'utf8', (err, text) => {
+    if (err) return send(res, 404, 'That share link has expired or never existed.');
+    send(res, 200, text);
+  });
+}
+
 function serveStatic(req, res, urlPath) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
   // "/" and room links like "/my-room" (one segment, no dot) get the app
@@ -433,6 +458,11 @@ http.createServer(async (req, res) => {
     const parts = pathname.split('/').filter(Boolean);
     if (parts[0] === 'live') await handleLive(req, res, parts.slice(1), searchParams);
     else if (parts[0] === 'reddit') await handleReddit(req, res, parts.slice(1));
+    else if (parts[0] === 'share') await handleShare(req, res, parts.slice(1));
+    else if (parts[0] === 's' && parts.length === 2 && SHARE_ID.test(parts[1])) {
+      res.writeHead(302, { location: `/?s=${parts[1]}`, 'cache-control': 'no-store' });
+      res.end();
+    }
     else if (parts[0] === 'media' && parts.length === 1 && /^(GET|HEAD)$/.test(req.method)) await handleMedia(req, res, searchParams);
     else serveStatic(req, res, pathname);
   } catch (e) {

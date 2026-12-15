@@ -1472,7 +1472,15 @@ $('shareBtn').onclick = async () => {
     .filter(f => isLocal(f.saved)).length;
   // In the query (?setup=), not the #hash: opening a #hash link where the app is already open
   // doesn't reload the page, and some apps drop the #part, so the old setup stayed up
-  const link = `${location.origin}${location.pathname}?setup=${await packSetup(setup)}`;
+  const packed = await packSetup(setup);
+  let link = `${location.origin}${location.pathname}?setup=${packed}`;
+  // A short link when server.js is running; the long one still works without it
+  if (await hasServer) {
+    try {
+      const res = await fetch('share', { method: 'POST', body: packed });
+      if (res.ok) link = new URL(`s/${(await res.json()).id}`, location.origin + '/').href;
+    } catch {}
+  }
   const copied = await copyLink(link);
   setStatus((copied ? 'Link copied.' : `Copy this link:\n${link}`) +
     (local ? `\n${local} file(s) from your computer aren't included. Use links, or Go live, to share them.` : ''));
@@ -1700,10 +1708,13 @@ async function start() {
   const sharedSetup = new URLSearchParams(location.search).get('setup') ||
     location.hash.startsWith('#setup=') && location.hash.slice('#setup='.length);
   if (liveId) return joinLive(liveId);
-  if (sharedSetup) {
+  // Short links (/s/<id> sends the browser to /?s=<id>): the setup is kept on the server
+  const shortId = new URLSearchParams(location.search).get('s');
+  if (shortId || sharedSetup) {
     // So reloading doesn't re-apply it
     const rest = new URLSearchParams(location.search);
     rest.delete('setup');
+    rest.delete('s');
     history.replaceState(null, '', location.pathname + (rest.size ? `?${rest}` : ''));
     // Browsers only allow sound and full screen after a tap, so a shared setup opens with a
     // Start button that does both in one go
@@ -1721,7 +1732,10 @@ async function start() {
       startBtn.textContent = '▶︎ Start';
       startBtn.disabled = false;
     };
-    return unpackSetup(sharedSetup)
+    const packed = shortId
+      ? fetch(`share/${encodeURIComponent(shortId)}`).then(r => r.ok ? r.text() : Promise.reject())
+      : Promise.resolve(sharedSetup);
+    return packed.then(unpackSetup)
       .then(setup => {
         applyFields(setup.fields);
         applyImages(setup.images);
